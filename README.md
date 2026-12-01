@@ -1,4 +1,4 @@
-# 🛡️ Classificador de Spam — Do Notebook à Produção (Etapa 1)
+# 🛡️ Classificador de Spam — Do Notebook à Produção (Etapas 1 a 5)
 
 > **Componente Curricular:** MLOps e Deploy  
 > **Dupla:** Rafaela & Francisco  
@@ -52,9 +52,9 @@ flowchart LR
 | **Servidor ASGI** | **Uvicorn** (`0.34.0`) | Servidor rápido e padrão de mercado para execução de aplicações FastAPI. |
 | **Machine Learning** | **scikit-learn** (`1.8.0`) + **Joblib** (`1.6.0`) | Versão obrigatória e exata para carregamento íntegro do artefato serializado `modelo.joblib`, evitando incompatibilidades de desserialização (`InconsistentVersionWarning`). |
 | **Interface Web** | HTML5, CSS3 Moderno e Vanilla JavaScript | Desenvolvido sem frameworks pesados (Node.js/React/Vue), garantindo carregamento instantâneo, zero dependências externas extras e execução leve acoplada ao próprio FastAPI (`StaticFiles`). |
-| **Containerização** | **Docker** (`python:3.12-slim`) | Garante reprodutibilidade entre ambientes, cache otimizado de camadas e isolamento de segredos via `.dockerignore`. |
-| **Orquestração Local** | **Kubernetes** (`Docker Desktop / kubeadm`) | Gerencia réplicas (`Deployment`), sondas de saúde e prontidão (`livenessProbe` e `readinessProbe` em `/health`), injeção de segredos (`Secret`) e balanceamento (`Service`). |
-| **Observabilidade & Logs** | **Python Logging** | Logs estruturados padronizados (`INFO` para inferências bem-sucedidas e carregamento de modelo, `WARNING` para erros 400 e acessos 401 não autorizados). |
+| **Containerização** | **Docker** (`python:3.12-slim`) | Garante reprodutibilidade entre ambientes, cache otimizado de camadas, execução sem privilégios (`appuser`) e isolamento de segredos via `.dockerignore`. |
+| **Orquestração Local** | **Kubernetes** (`Docker Desktop / kubeadm`) | Gerencia réplicas (`Deployment` com `RollingUpdate`), sondas de saúde e prontidão (`livenessProbe` em `/health` e `readinessProbe` em `/ready`), recursos, `CronJob`, `Secret` e `Service`. |
+| **Observabilidade & Alertas** | **JSON Logs (`stdout`) + Monitor Python** | Logs estruturados em JSON com `X-Request-ID` (sem dados sensíveis), telemetria em `/metrics` e automação de alertas/recuperação em `scripts/verificar_saude.py`. |
 | **Hospedagem / Deploy** | **Render** | Permite deploy contínuo direto do GitHub, integração nativa de variáveis de ambiente seguras e plano gratuito estável. |
 
 ---
@@ -70,6 +70,17 @@ Verifica a disponibilidade da aplicação (*liveness probe*). **Não exige chave
     "status": "ok",
     "versao": "v1",
     "ambiente": "dev"
+  }
+  ```
+
+### `GET /ready`
+Verifica a prontidão da aplicação para receber tráfego (*readiness probe*), validando se o artefato `modelo.joblib` está carregado em memória.
+* **Códigos HTTP:** `200 OK` (modelo carregado) ou `503 Service Unavailable` (modelo indisponível).
+* **Exemplo de Resposta:**
+  ```json
+  {
+    "status": "pronto",
+    "versao": "v1"
   }
   ```
 
@@ -253,7 +264,7 @@ curl -i -X POST http://localhost:8000/predict \
 
 ## 7. Testes Automatizados e Pipeline de CI/CD
 
-O projeto possui **9 testes automatizados** divididos em `tests/test_api.py` (testes funcionais: `/health`, `/ready`, `/metrics`, predição `spam` e `nao_spam`, interface web `GET /`) e `tests/test_security.py` (testes de segurança e validação: erros `401` e `400`).
+O projeto possui **10 testes automatizados** divididos em `tests/test_api.py` (6 testes funcionais: `/health`, `/ready`, `/metrics`, predição `spam` e `nao_spam`, interface web `GET /`) e `tests/test_security.py` (4 testes de segurança e validação: erros `401`, erro `400` e cabeçalhos HTTP OWASP).
 
 ### Rodar os testes e o linter localmente
 ```bash
@@ -279,7 +290,7 @@ O workflow definido em `.github/workflows/ci.yml` executa automaticamente 4 etap
   ```
 * **Probes e Recursos no Kubernetes (`k8s/deployment.yaml`):**
   * `livenessProbe` em `GET /health` e `readinessProbe` em `GET /ready`.
-  * Estratégia `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`) e limites de recursos (`requests: 100m CPU / 128Mi RAM`, `limits: 256Mi RAM`).
+  * Estratégia `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`) e limites de recursos (`requests: 100m CPU / 128Mi RAM`, `limits: 500m CPU / 256Mi RAM`).
 * **Script de Verificação, Alertas e Auto-Recuperação (`scripts/verificar_saude.py`):**
   * Monitora `/health` e `/metrics` a cada 10 segundos, emitindo alertas em JSON se a latência média ultrapassar `500 ms`, se `erros_5xx > 5` ou se o serviço cair (acionando `kubectl rollout restart deployment/spam-api` após 3 falhas seguidas):
     ```bash
@@ -295,22 +306,29 @@ O workflow definido em `.github/workflows/ci.yml` executa automaticamente 4 etap
 
 ---
 
-## 9. Divisão de Responsabilidades da Dupla
+## 9. Gestão de Incidentes, Rollback e Pós-Morte (Etapa 5)
 
-O desenvolvimento foi conduzido em regime de **Pair Programming** (piloto e copiloto), com alternância de tarefas:
+A operação de resposta a incidentes, contenção por *rollback* e análise pós-incidente (*blameless post-mortem*) está documentada e validada nos artefatos oficiais do repositório:
+
+* **[Plano de Rollback e Resposta a Incidentes (`docs/plano_rollback.md`)](docs/plano_rollback.md):** define gatilhos objetivos (`erros_5xx > 5`, `latencia_media_ms > 500 ms`, `/ready` `503`, `CrashLoopBackOff`/`OOMKilled`), autonomia de decisão, comandos de reversão no Kubernetes (`kubectl rollout undo`) e via Git/CD, limites do que o rollback do `Deployment` não desfaz (`Secret`/`ConfigMap`), checklist de validação pós-recuperação e guia rápido de diagnóstico `kubectl`.
+* **[Relatório Técnico de Pós-Morte (`docs/relatorio_pos_morte.md`)](docs/relatorio_pos_morte.md):** consolida o simulado real executado no cluster local com a imagem `spam-api:v2` (branch `simulado/incidente-v2`), contendo linha do tempo com fontes verificáveis, caderno de investigação, evidências coletadas (`GET /metrics`, logs JSON com `X-Request-ID`, alertas do `verificar_saude.py` e saídas `kubectl`), análise dos **Cinco Porquês**, rollback validado em 25 segundos (`REVISION 2` → `REVISION 3`) e plano de ação com melhorias de observabilidade.
+
+---
+
+## 10. Divisão de Responsabilidades da Dupla
+
+O desenvolvimento foi conduzido em regime de **Pair Programming** (piloto e copiloto), com alternância de tarefas ao longo das 5 etapas:
 
 * **Francisco:**
   * Configuração inicial do ambiente virtual e dependências exatas (`scikit-learn==1.8.0`).
-  * Implementação da arquitetura base do FastAPI e carregamento do modelo em memória.
-  * Construção e estilização da interface web (`index.html`) com tema Dark Mode.
-  * Criação do coletor de métricas e gerador de carga (50 requisições).
-  * Containerização com Dockerfile e manifesto base do Kubernetes.
-  * Configuração do workflow de CI/CD para deploy no Render via Webhook.
+  * Implementação da arquitetura base do FastAPI, endpoint `/ready`, logs JSON com `X-Request-ID` e hardening de segurança (cabeçalhos OWASP e `secrets.compare_digest`).
+  * Construção e estilização da interface web (`index.html`) com tema Dark Mode, coletor de métricas e gerador de carga (50 requisições).
+  * Containerização com `Dockerfile` (`appuser`), manifestos Kubernetes (`Deployment` com `RollingUpdate`/`resources` e `CronJob`) e script `scripts/verificar_saude.py`.
+  * Expansão do pipeline de CI/CD de 4 etapas (Ruff, Pytest, GHCR e Deploy Hook no Render) e execução técnica do simulado `v2` → rollback `v1`.
 
 * **Rafaela:**
   * Implementação da lógica de autenticação por cabeçalho `X-API-Key` e validações de erro (HTTP 401 e 400).
-  * Implementação da observabilidade com logs estruturados (`logging`) na API (`INFO` e `WARNING`).
-  * Configuração e inclusão da sonda de prontidão (`readinessProbe`) no manifesto Kubernetes para evitar tráfego antes do carregamento do modelo.
-  * Elaboração e expansão da suíte de 8 testes automatizados unitários e de integração (`tests/test_api.py`), cobrindo `nao_spam` e rota estática raiz (`GET /`).
+  * Implementação inicial da observabilidade de predições e acessos não autorizados, além da inclusão da `readinessProbe` no manifesto Kubernetes.
+  * Elaboração e expansão da suíte de 10 testes automatizados funcionais e de segurança (`tests/test_api.py` e `tests/test_security.py`), cobrindo `nao_spam`, rota raiz (`GET /`) e proteções HTTP.
   * Configuração da política de CORS para garantir integridade das chamadas da interface.
-  * Estruturação e redação da documentação técnica no `README.md` e fechamento da versão `v1`.
+  * Estruturação do Plano de Rollback (`docs/plano_rollback.md`), consolidação do Relatório Técnico de Pós-Morte (`docs/relatorio_pos_morte.md`) e atualização da documentação oficial no `README.md`.
